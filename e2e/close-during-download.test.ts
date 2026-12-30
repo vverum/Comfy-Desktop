@@ -71,11 +71,13 @@ test('Keep an export downloading after dismissing Close window and Quit Comfy @m
     await clickInstallTile(panel, name)
     await waitForWebContents(app, remoteUrl, 60_000)
     await app.evaluate(
-      ({ app, dialog }, paths) => {
-        app.setPath('downloads', paths.downloads)
-        dialog.showSaveDialogSync = () => paths.destination
+      ({ app, webContents }, { downloads, destination, remoteUrl }) => {
+        app.setPath('downloads', downloads)
+        const page = webContents.getAllWebContents().find((wc) => wc.getURL() === remoteUrl)
+        if (!page) throw new Error('The download page is not open')
+        page.session.once('will-download', (_event, item) => item.setSavePath(destination))
       },
-      { downloads, destination }
+      { downloads, destination, remoteUrl }
     )
     const page = new WebContentsPage(app, remoteUrl)
     await page.waitForVisible('#download')

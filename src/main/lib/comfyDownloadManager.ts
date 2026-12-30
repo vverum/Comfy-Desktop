@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto'
-import { app, BrowserWindow, dialog, nativeImage, net, session as electronSession } from 'electron'
+import { app, BrowserWindow, nativeImage, net, session as electronSession } from 'electron'
 import { EventEmitter } from 'events'
 import fs from 'fs'
 import path from 'path'
@@ -1829,7 +1829,7 @@ function reportTransferProgress(
 
 function attachDownloadListeners(item: Electron.DownloadItem, pending: PendingDownload): void {
   item.on('updated', (_ev, state) => {
-    if (state !== 'progressing') return
+    if (state !== 'progressing' || !pendingDownloads.has(pending.id)) return
     reportTransferProgress(
       pending,
       item.getReceivedBytes(),
@@ -1839,6 +1839,7 @@ function attachDownloadListeners(item: Electron.DownloadItem, pending: PendingDo
   })
 
   item.once('done', (_ev, state) => {
+    if (!pendingDownloads.has(pending.id)) return
     if (state === 'completed') {
       if (pending.preserveRequestedFilename && pending.tempPath) {
         const tempPath = pending.tempPath
@@ -1956,6 +1957,31 @@ function attachDownloadListeners(item: Electron.DownloadItem, pending: PendingDo
   })
 }
 
+function trackGeneralDownload(general: PendingDownload, savePath: string): void {
+  if (savePath) {
+    general.savePath = savePath
+    general.filename = path.basename(savePath)
+    general.lastProgress = { ...general.lastProgress, filename: general.filename }
+  }
+  registerPending(general)
+  reportProgress(general.lastProgress)
+}
+
+function trackAfterSaveDialog(item: Electron.DownloadItem, general: PendingDownload): void {
+  const trackChosenPath = (): void => {
+    const savePath = item.getSavePath()
+    if (!savePath || pendingDownloads.has(general.id)) return
+    settings.set('lastSaveDialogDir', path.dirname(savePath))
+    trackGeneralDownload(general, savePath)
+  }
+  item.on('updated', trackChosenPath)
+  item.once('done', (_event, state) => {
+    trackChosenPath()
+    const failedBeforeChoice = state !== 'cancelled' && !pendingDownloads.has(general.id)
+    if (failedBeforeChoice) trackGeneralDownload(general, '')
+  })
+}
+
 export function attachSessionDownloadHandler(sess: Electron.Session): void {
   if (attachedSessions.has(sess)) return
   attachedSessions.add(sess)
@@ -2039,19 +2065,30 @@ export function attachSessionDownloadHandler(sess: Electron.Session): void {
       const win =
         sourceWin ?? BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? null
 
-      let savePath: string | undefined
+      const url = item.getURL()
+      const id = randomUUID()
+      const general: PendingDownload = {
+        id,
+        kind: 'general',
+        url,
+        filename: suggestedName,
+        directory: '',
+        savePath: '',
+        window: (win || mainWindow)!,
+        subscriberWindows: new Set(),
+        subscriberContents: new Set(),
+        item,
+        lastProgress: { id, url, filename: suggestedName, progress: 0, status: 'pending' },
+        speed: createSpeedMeter()
+      }
+
       if (win) {
-        const filePath = dialog.showSaveDialogSync(win, {
+        item.setSaveDialogOptions({
+          title: suggestedName,
           defaultPath: path.join(startDir, suggestedName),
           filters: buildSaveDialogFilters(suggestedName)
         })
-        if (filePath) {
-          savePath = filePath
-          settings.set('lastSaveDialogDir', path.dirname(filePath))
-        } else {
-          item.cancel()
-          return
-        }
+        trackAfterSaveDialog(item, general)
       } else {
         let candidate = path.join(startDir, suggestedName)
         let i = 1
@@ -2061,31 +2098,9 @@ export function attachSessionDownloadHandler(sess: Electron.Session): void {
           candidate = path.join(startDir, `${base} (${i})${ext}`)
           i++
         }
-        savePath = candidate
+        item.setSavePath(candidate)
+        trackGeneralDownload(general, candidate)
       }
-
-      item.setSavePath(savePath)
-
-      const url = item.getURL()
-      const filename = path.basename(savePath)
-      const fallbackWindow = win || mainWindow || BrowserWindow.getAllWindows()[0]
-      const id = randomUUID()
-      const general: PendingDownload = {
-        id,
-        kind: 'general',
-        url,
-        filename,
-        directory: '',
-        savePath,
-        window: fallbackWindow!,
-        subscriberWindows: new Set(),
-        subscriberContents: new Set(),
-        item,
-        lastProgress: { id, url, filename, progress: 0, status: 'pending' },
-        speed: createSpeedMeter()
-      }
-      registerPending(general)
-      reportProgress(general.lastProgress)
       attachDownloadListeners(item, general)
     }
   })

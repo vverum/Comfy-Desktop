@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { EventEmitter } from 'events'
 import os from 'os'
 import fs from 'fs'
 import path from 'path'
@@ -1636,6 +1637,111 @@ describe('page-initiated download URL policy', () => {
     willDownload!({}, item, null)
     expect(cancel).toHaveBeenCalledTimes(1)
     expect(setSavePath).not.toHaveBeenCalled()
+  })
+})
+
+describe('page-initiated save dialog', () => {
+  const url = 'http://127.0.0.1:8188/api/view?filename=save.png'
+
+  async function openSaveDialog() {
+    const { BrowserWindow } = await import('electron')
+    const send = vi.fn()
+    const win = {
+      isDestroyed: () => false,
+      setProgressBar: vi.fn(),
+      webContents: { send, isDestroyed: () => false }
+    } as unknown as Electron.BrowserWindow
+    Object.assign(BrowserWindow, { fromWebContents: () => win })
+    let willDownload:
+      ((event: unknown, item: Electron.DownloadItem, webContents: unknown) => void) | undefined
+    mod.attachSessionDownloadHandler({
+      on: (_event: string, handler: typeof willDownload) => {
+        willDownload = handler
+      }
+    } as unknown as Electron.Session)
+    let savePath = ''
+    const setSaveDialogOptions = vi.fn<(options: Electron.SaveDialogOptions) => void>()
+    const setSavePath = vi.fn()
+    const item = Object.assign(new EventEmitter(), {
+      getURLChain: () => [url],
+      getURL: () => url,
+      getFilename: () => 'save.png',
+      getSavePath: () => savePath,
+      getTotalBytes: () => 10,
+      getReceivedBytes: () => 10,
+      isPaused: () => false,
+      setSaveDialogOptions,
+      setSavePath
+    })
+    const idsBefore = new Set(mod.getAllDownloads().map((row) => row.id))
+    willDownload!({}, item as unknown as Electron.DownloadItem, {})
+    return {
+      item,
+      setSaveDialogOptions,
+      setSavePath,
+      choose: (chosen: string) => {
+        savePath = chosen
+      },
+      rows: () => mod.getAllDownloads().filter((row) => !idsBefore.has(row.id))
+    }
+  }
+
+  let setSetting: ReturnType<typeof vi.spyOn>
+  beforeEach(() => {
+    setSetting = vi.spyOn(settings, 'set').mockImplementation(() => undefined)
+  })
+  afterEach(async () => {
+    setSetting.mockRestore()
+    const { BrowserWindow } = await import('electron')
+    Reflect.deleteProperty(BrowserWindow, 'fromWebContents')
+  })
+
+  it('leaves the single save dialog to Electron and lists nothing until a path is chosen', async () => {
+    const h = await openSaveDialog()
+    expect(h.setSaveDialogOptions).toHaveBeenCalledExactlyOnceWith({
+      title: 'save.png',
+      defaultPath: expect.stringMatching(/save\.png$/),
+      filters: mod.buildSaveDialogFilters('save.png')
+    })
+    expect(h.setSavePath).not.toHaveBeenCalled()
+    h.item.emit('updated', {}, 'progressing')
+    expect(h.rows()).toEqual([])
+    expect(setSetting).not.toHaveBeenCalled()
+  })
+
+  it('tracks the download under the chosen name and remembers its folder', async () => {
+    const h = await openSaveDialog()
+    h.item.emit('updated', {}, 'progressing')
+    const chosen = path.join(os.tmpdir(), 'picked', 'renamed.png')
+    h.choose(chosen)
+    h.item.emit('updated', {}, 'progressing')
+    expect(h.rows()).toMatchObject([{ filename: 'renamed.png', status: 'downloading' }])
+    h.item.emit('updated', {}, 'progressing')
+    h.item.emit('done', {}, 'completed')
+    expect(h.rows()).toMatchObject([
+      { filename: 'renamed.png', status: 'completed', savePath: chosen }
+    ])
+    expect(setSetting).toHaveBeenCalledExactlyOnceWith('lastSaveDialogDir', path.dirname(chosen))
+  })
+
+  it('records a download that finishes without an update after the choice', async () => {
+    const h = await openSaveDialog()
+    h.choose(path.join(os.tmpdir(), 'quick.png'))
+    h.item.emit('done', {}, 'completed')
+    expect(h.rows()).toMatchObject([{ filename: 'quick.png', status: 'completed' }])
+  })
+
+  it('lists nothing when the dialog is dismissed', async () => {
+    const h = await openSaveDialog()
+    h.item.emit('done', {}, 'cancelled')
+    expect(h.rows()).toEqual([])
+    expect(setSetting).not.toHaveBeenCalled()
+  })
+
+  it('reports a download that fails while the dialog is open', async () => {
+    const h = await openSaveDialog()
+    h.item.emit('done', {}, 'interrupted')
+    expect(h.rows()).toMatchObject([{ filename: 'save.png', status: 'error' }])
   })
 })
 
